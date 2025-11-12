@@ -21,6 +21,7 @@ void PrintMenu() {
     cout << "11. 批量插入数据\n";
     cout << "12. 显示缓冲池信息\n";
     cout << "13. help（显示菜单）\n";
+    cout << "14. 重组表\n";
     cout << "0. 保存并退出系统\n";
     cout << "=======================================\n";
 }
@@ -232,7 +233,7 @@ void PrintRecord(const vector<AttrCatEntry>& attrs, const char* pData) {
 int main() {
     cout << "==== MyDB 系统初始化 ====\n";
     int bufferSize;
-    cout << "请输入缓冲池块数: ";
+    cout << "请输入缓冲池块数+4: ";
     cin >> bufferSize;
     cout << "请输入磁盘块数上限: ";
     cin >> g_diskBlocks;
@@ -408,7 +409,7 @@ int main() {
                         if (g_openFile.GetRec(rid, rec) == 0) {
                             char* recData;
                             rec.GetData(recData);
-                            cout << "RID(" << pageNum << "," << i << "): ";
+                            cout << "RID(" << pageNum << "," << i << "): "<< endl;
                             PrintRecord(attrs, recData);
                             recordCount++;
                         }

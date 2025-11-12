@@ -51,62 +51,215 @@ RC RM_FileHandle::InsertRec(const char* recordBuf, int recordLen) {
 
     RC rc;
     PF_PageHandle pageHandle;
-    PageNum pageNum;
+    PageNum curPage = -1;
 
-    // === 1. 找空闲页 ===
-    rc = FindFreePage(pageNum, pageHandle);
+    // 理论最小需要空间
+    int minNeeded = sizeof(RM_SlotEntry) + relInfo.fixedRecordSize;
+
+    // 1. 从空闲链的头开始
+    rc = FindFreePage(curPage, pageHandle);
     if (rc != 0) {
-        // 若无空闲页，则分配新页
-        rc = pfFileHandle->AllocatePage(pageHandle);
-        if (rc != 0) return rc;
-
-        pageHandle.GetPageNum(pageNum);
-
-        rc = InitNewPage(pageHandle, pageNum);
-        if (rc != 0) {
-            pfFileHandle->UnpinPage(pageNum);// newadd
-            return rc;
-        }
-    }
-
-    // === 2. 插入记录 ===
-    rc = InsertIntoPage(pageHandle, recordBuf, recordLen);
-    if (rc != 0) {
-        // 当前页放不下，尝试新页
-        pfFileHandle->UnpinPage(pageNum);// newadd
+        // 链表为空或 head 不可用 => 直接新建页并插入（旧逻辑）
         PF_PageHandle newPage;
-        RC newRc = pfFileHandle->AllocatePage(newPage);
-        if (newRc != 0) return newRc;
+        rc = pfFileHandle->AllocatePage(newPage);
+        if (rc != 0) return rc;
 
         PageNum newPageNum;
         newPage.GetPageNum(newPageNum);
-        InitNewPage(newPage, newPageNum);
-        rc = InsertIntoPage(newPage, recordBuf, recordLen);
 
+        // 初始化新页
+        rc = InitNewPage(newPage, newPageNum);
         if (rc != 0) {
             pfFileHandle->UnpinPage(newPageNum);
             return rc;
         }
 
-        pfFileHandle->MarkDirty(newPageNum);
-        pfFileHandle->UnpinPage(newPageNum);
+        // 在新页插入
+        rc = InsertIntoPage(newPage, recordBuf, recordLen);
+        if (rc != 0) {
+            pfFileHandle->UnpinPage(newPageNum);
+            return rc;
+        }
 
-        fileHdr.numPages++;
+        // 更新文件头
         fileHdr.recordCount++;
         headerChanged = true;
+
+        pfFileHandle->MarkDirty(newPageNum);
+        pfFileHandle->UnpinPage(newPageNum);
         return 0;
     }
 
-    // === 3. 成功插入后更新文件头 ===
-    fileHdr.recordCount++;
-    headerChanged = true;
+    // 如果找到 head，则从 head 开始沿 nextFree 链寻找可以插入的页
+    PageNum pageNum = curPage;
+    PageNum prevPageNum = -1; // 用于链表删除时更新前驱
+    PF_PageHandle curHandle;
+    // curHandle 已由 FindFreePage pin 并返回在 pageHandle
+    curHandle = pageHandle;
 
-    // 写回页
-    pfFileHandle->MarkDirty(pageNum);
-    pfFileHandle->UnpinPage(pageNum);
+    while (pageNum != -1) {
+        // 尝试在该页插入
+        rc = InsertIntoPage(curHandle, recordBuf, recordLen);
+        if (rc == 0) {
+            // 成功插入，更新 file header 与可能的空闲链修改
+            // 先读取当前页头（因为 InsertIntoPage 已写回页头但我们需最新值）
+            char* pData = nullptr;
+            curHandle.GetData(pData);
+            RM_PageHdr hdr;// 当前页头信息
+            ReadPageHeader(pData, hdr);
 
-    return 0;
+            // 如果插入后该页剩余空间不足以继续作为 free page（小于 minNeeded），
+            // 则需要把该页从 free 链表中移除 —— 更新前驱或 fileHdr.firstFree。
+            if (hdr.freeSpace < minNeeded) {
+                rc = pfFileHandle->GetPrevPage(pageNum, curHandle);//pageNum curHandle已为前一页
+                if (rc == 0) {
+                    // 成功拿到前一页
+                   char* pPrevData = nullptr;
+                   curHandle.GetData(pPrevData);
+                   RM_PageHdr prevHdr;
+                   ReadPageHeader(pPrevData, prevHdr);
+                   prevHdr.nextFree = hdr.nextFree;
+                   WritePageHeader(pPrevData, prevHdr);
+                   pfFileHandle->MarkDirty(pageNum);
+                   pfFileHandle->UnpinPage(pageNum);
+                }
+                else {
+                    // 自己为第一
+                    fileHdr.firstFree = hdr.nextFree;
+                    headerChanged = true;
+                }
+
+            }
+            // 更新文件头记录数
+            fileHdr.recordCount++;
+            headerChanged = true;
+
+            // 完成：unpin 当前页并返回
+            pfFileHandle->UnpinPage(curPage);
+            pfFileHandle->UnpinPage(pageNum);
+            return 0;
+        }
+
+        // 如果插入失败（变长记录放不下），则继续到 nextFree
+        // 先读取当前页头以获得 nextFree
+        char* pData = nullptr;
+        curHandle.GetData(pData);
+        RM_PageHdr hdr;
+        ReadPageHeader(pData, hdr);
+        PageNum next = hdr.nextFree;
+
+        // unpin current page before moving on
+        pfFileHandle->UnpinPage(pageNum);
+
+        // move prev->cur
+        prevPageNum = pageNum;
+
+        if (next == -1) {
+            // 链表尾部已到，没有可以插入的旧页 —— 新建页并插入
+            PF_PageHandle newPage;
+            rc = pfFileHandle->AllocatePage(newPage);
+            if (rc != 0) return rc;
+
+            PageNum newPageNum;
+            newPage.GetPageNum(newPageNum);
+
+            rc = InitNewPage(newPage, newPageNum);
+            if (rc != 0) {
+                pfFileHandle->UnpinPage(newPageNum);
+                return rc;
+            }
+
+            rc = InsertIntoPage(newPage, recordBuf, recordLen);
+            if (rc != 0) {
+                pfFileHandle->UnpinPage(newPageNum);
+                return rc;
+            }
+
+            // 将新页加到 free list? 新页刚插入后可能仍有空间或不，处理与之前一致：
+            // 如果新页剩余空间 >= minNeeded, 将其插入到 free list 前端（可选）。为简单，这里不插入链表。
+            fileHdr.recordCount++;
+            headerChanged = true;
+
+            pfFileHandle->MarkDirty(newPageNum);
+            pfFileHandle->UnpinPage(newPageNum);
+            return 0;
+        }
+
+        // 否则继续遍历下一个 free page
+        // 获取 next page 并 pin
+        if (pfFileHandle->GetThisPage(next, curHandle) != 0) {
+            // 读取下一页失败 —— 直接返回错误（注意 prev 已 unpinned）
+            return -1;
+        }
+        pageNum = next;
+        // loop continues
+    } // end while
+
+    // 理论上不会到这里
+    return -1;
 }
+
+//RC RM_FileHandle::InsertRec(const char* recordBuf, int recordLen) {
+//    if (!pfFileHandle || !recordBuf || recordLen <= 0)
+//        return -1;
+//
+//    RC rc;
+//    PF_PageHandle pageHandle;
+//    PageNum pageNum;
+//
+//    // === 1. 找空闲页 ===
+//    rc = FindFreePage(pageNum, pageHandle);
+//    if (rc != 0) {
+//        // 若无空闲页，则分配新页
+//        rc = pfFileHandle->AllocatePage(pageHandle);
+//        if (rc != 0) return rc;
+//
+//        pageHandle.GetPageNum(pageNum);
+//
+//        rc = InitNewPage(pageHandle, pageNum);
+//        if (rc != 0) {
+//            pfFileHandle->UnpinPage(pageNum);// newadd
+//            return rc;
+//        }
+//    }
+//
+//    // === 2. 插入记录 ===
+//    rc = InsertIntoPage(pageHandle, recordBuf, recordLen);
+//    if (rc != 0) {
+//        // 当前页放不下，尝试新页
+//        pfFileHandle->UnpinPage(pageNum);// newadd
+//        PF_PageHandle newPage;
+//        RC newRc = pfFileHandle->AllocatePage(newPage);
+//        if (newRc != 0) return newRc;
+//
+//        PageNum newPageNum;
+//        newPage.GetPageNum(newPageNum);
+//        InitNewPage(newPage, newPageNum);
+//        rc = InsertIntoPage(newPage, recordBuf, recordLen);
+//
+//        if (rc != 0) {
+//            pfFileHandle->UnpinPage(newPageNum);
+//            return rc;
+//        }
+//
+//        pfFileHandle->MarkDirty(newPageNum);
+//        pfFileHandle->UnpinPage(newPageNum);
+//
+//        fileHdr.recordCount++;
+//        headerChanged = true;
+//        return 0;
+//    }
+//
+//    // === 3. 成功插入后更新文件头 ===
+//    fileHdr.recordCount++;
+//    headerChanged = true;
+//
+//    // 写回页
+//    pfFileHandle->MarkDirty(pageNum);
+//    pfFileHandle->UnpinPage(pageNum);
+//
+//    return 0;
+//}
 
 // -------------------------------------------------------------
 // DeleteRec()
@@ -415,7 +568,7 @@ RC RM_FileHandle::CompactFile() {
 
         // 临时页缓冲区
         std::vector<char> temp(PF_PAGE_SIZE);
-        // 初始化临时页头（会在结束时写回）
+        // 初始化临时页头
         RM_PageHdr tempHdr;
         tempHdr.nextFree = -1;
         tempHdr.recordCount = 0;

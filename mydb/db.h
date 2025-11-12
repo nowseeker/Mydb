@@ -62,10 +62,21 @@ enum AttrType {
 //
 // Comparison operators
 //
-enum CompOp {
-    NO_OP,                                      // no comparison
-    EQ_OP, NE_OP, LT_OP, GT_OP, LE_OP, GE_OP    // binary atomic operators
-};
+//enum CompOp {
+//    NO_OP,                                      // no comparison
+//    EQ_OP, NE_OP, LT_OP, GT_OP, LE_OP, GE_OP    // binary atomic operators
+//};
+// Comparison operators used by index scans (reuse same as RM/SQL-style)
+typedef enum {
+    NO_OP = 0,
+    EQ_OP,    // =
+    LT_OP,    // <
+    GT_OP,    // >
+    LE_OP,    // <=
+    GE_OP,    // >=
+    NE_OP,    // !=
+    NO_MORE_OP
+} CompOp;
 
 //
 // Aggregation functions for group by
